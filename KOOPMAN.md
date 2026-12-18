@@ -7,6 +7,7 @@ this linear model gets to the nonlinear predictor T, at one step and at k steps.
 ```
 koopman/                     library
   config.py                  experiment config (YAML + key=value overrides)
+  ood.py                     distribution shift, refit-K, useful horizon, seed aggregation
   data.py                    exported z trajectories, window sampling inside documents
   forecasters.py             common predict(z0, ks) interface + mean/persistence/DMD/EDMD/MLP/RET-T/direct/Ulam
   models.py                  deep Koopman: lifting ψ, operator (dense | blockdiag | lstsq), decoder
@@ -19,7 +20,8 @@ scripts/koopman/
   export_z.py                Phase 1   z trajectories from a RET checkpoint
   fit_baselines.py           Phase 2
   train.py, sweep.sh         Phase 3
-  eval_horizon.py            Phase 4
+  eval_horizon.py            Phase 4 (also OOD: eval.z_dir, eval.refit_split)
+  prepare_ood.py, run_ood.sh, ood_summary.py   Phase 5: OOD ladder + seeds
   koopman.sbatch             Slurm template
 configs/koopman/{gptoss20b,pythia160m}.yaml
 tests/test_koopman.py
@@ -143,6 +145,56 @@ How to read the numbers:
 - **r2_onestep_allpairs** uses every (z_t, z_{t+1}) pair of the split, which is directly comparable
   to the closure R² in the paper. The horizon metrics use only starts where t+128 is still in the
   same document, so they are computed on a slightly different set of positions.
+
+## 5. Distribution shift and seeds
+
+All forecasters stay frozen (fitted on NuminaMath only) and are scored on test sets that move
+progressively further from the training data. Each OOD set has a `test` split (1000 docs) and a
+`val` split (200 docs) that is only used to refit K.
+
+| level | set | what changes |
+|---|---|---|
+| 0 | NuminaMath test (`eval/test`) | nothing: held-out problems |
+| 1 | `numina_high`, `numina_t1` | same problems; GPT-OSS at reasoning_effort=high / temperature 1.0 |
+| 2 | `mmlu` | the task: MMLU questions, GPT-OSS's own answers |
+| 3 | `numina_ref` | the author: the dataset's reference solutions, read by GPT-OSS |
+| 4 | `tinystories` | everything: children's stories as a user message, no reasoning |
+
+`scripts/koopman/run_ood.sh` runs the whole thing in stages. Each stage skips finished work, so
+you can resubmit it after a timeout:
+
+```bash
+bash scripts/koopman/run_ood.sh data      # prepare_ood.py: build data/ood/<set>/{val,test} (vLLM env via VLLM_PY)
+bash scripts/koopman/run_ood.sh export    # export_z.py per set -> <z_dir>_ood/<set>
+bash scripts/koopman/run_ood.sh seeds     # seeds 1,2: dmd/edmd/mlp(h512)/direct baselines + the deep Koopman sweep
+bash scripts/koopman/run_ood.sh eval      # level 0, refit control, every OOD level, then ood_summary.py
+```
+
+What is new in the evaluation (`eval_horizon.py`):
+- **`eval.z_dir=<dir>`**: evaluates on z exported from another dataset. `data.z_dir` still points
+  at the training z.
+- **Shift**: Fréchet distance (divided by d) and mean squared Mahalanobis distance (divided by d)
+  between the eval z and the train z. For in-distribution data, Mahalanobis/d is about 1.
+- **`eval.refit_split=val`**: every model with a free linear K is also scored as `refitK_<name>`.
+  This covers deep Koopman (dense/lstsq), DMD and EDMD.
+  - K is refit by ridge least squares on that split, shrunk toward the trained K.
+  - The lifting and the readout stay fixed.
+  - If the refit recovers the loss, only the operator changed. If it doesn't, the lifting does not
+    span the new dynamics.
+  - The `idrefit` run applies the same refit to in-distribution data as a control.
+- **Useful horizon k\***: the largest k where R²(k) ≥ `eval.useful_r2` (0.5). It is log-interpolated
+  between grid points and appears in `summary.md`.
+- **`summary_seeds.md`**: mean ± std over runs whose names differ only in `_s<seed>`.
+  - Baselines fitted with `train.seed=S` (S ≠ 0) are saved as `<name>_sS`.
+
+`ood_summary.py` writes everything to `eval/ood/`:
+- `ood_summary.md`: shift per level, then R²(1/8/32/128) and k\* per level and model.
+- `ood_r2_vs_k.png`: one panel per level.
+- `ood_horizon_vs_shift.png`: k\* against the Fréchet shift.
+
+By default it shows:
+- the best deep Koopman run at level 0 (by R²(32)) and its refit;
+- `direct_mlp`, `mlp_h512_H1`, `mlp_h512_H32`, `edmd_rff2048`, `dmd` and persistence.
 
 ## Config notes
 

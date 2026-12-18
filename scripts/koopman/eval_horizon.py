@@ -7,9 +7,19 @@
 
 By default every <experiment_dir>/baselines/*/model.pt and runs/*/model.pt is evaluated.
 
+Out-of-distribution data (z exported from another dataset with the same RET checkpoint):
+
+    python scripts/koopman/eval_horizon.py configs/koopman/gptoss20b.yaml \\
+        eval.z_dir=outputs/koopman/GptOss20B_numina_l11/z_ood/mmlu eval.refit_split=val --tag mmlu --no-analysis
+
+data.z_dir still points at the training z (k-means cache, train statistics for the shift metrics).
+With eval.refit_split, every linear Koopman model (deep dense/lstsq, DMD, EDMD) is also scored with K
+refit on that split ("refitK_<name>"; lifting and readout unchanged).
+
 Outputs in <experiment_dir>/eval/<split>[_<tag>]/:
-    results.json          everything (one-step all-pairs, horizon metrics, Koopman analysis)
+    results.json          everything (one-step all-pairs, horizon metrics, Koopman analysis, shift)
     summary.csv           one row per model
+    summary_seeds.md      mean ± std over runs that differ only in the seed suffix (_s0, _s1, ...)
     horizon_long.csv      model, k, metric, value
     r2_vs_k.png, skill_vs_k.png, cluster_acc_vs_k.png, group_acc_vs_k.png, cos_vs_k.png
     eigs_<model>.png, eta2_<model>.png   (Koopman-type models)
@@ -18,6 +28,8 @@ Metrics
     r2_onestep_allpairs   pooled R^2 over every (z_t, z_{t+1}) pair of the split — the paper's closure number
     r2 / skill / cos / norm_ratio / cluster_acc / group_acc at each k, on starts whose whole window
     t..t+max(k) lies in one document (strided by eval.stride, capped by eval.max_starts)
+    useful_horizon        largest k with R^2(k) >= eval.useful_r2 (log-interpolated between grid points)
+    shift                 Frechet / Mahalanobis distance of the eval z distribution from train (koopman/ood.py)
 """
 from __future__ import annotations
 
@@ -44,6 +56,9 @@ from koopman.config import add_config_args, load_koopman_config  # noqa: E402
 from koopman.data import compute_stats, open_split  # noqa: E402
 from koopman.forecasters import is_koopman, load_forecaster, param_count  # noqa: E402
 from koopman.metrics import evaluate  # noqa: E402
+from koopman.ood import (  # noqa: E402
+    aggregate_seeds, can_refit, distribution_shift, format_horizon, format_mean_std, refit_operator, useful_horizon,
+)
 from koopman.plots import family_of, plot_eigs, plot_eta2, plot_metric_vs_k  # noqa: E402
 
 logger = logging.getLogger("eval_horizon")
@@ -100,7 +115,25 @@ def main(argv=None) -> None:
     out_dir = exp_dir / "eval" / (ec.split + (f"_{args.tag}" if args.tag else ""))
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    split = open_split(dc.z_dir, ec.split, ec.max_docs, dc.in_memory, dc.data_device)
+    eval_z_dir = ec.z_dir or dc.z_dir
+    split = open_split(eval_z_dir, ec.split, ec.max_docs, dc.in_memory, dc.data_device)
+
+    shift = None
+    try:  # the shift metrics must never kill the evaluation
+        train_mm = open_split(dc.z_dir, dc.train_split, dc.max_train_docs, False, "cpu")
+        shift = distribution_shift(train_mm, split, max_tokens=ec.shift_max_tokens, seed=ec.seed)
+        logger.info("Shift of %s/%s vs train: frechet/d=%.4f mahalanobis/d=%.3f mean_shift/d=%.4f", eval_z_dir,
+                    ec.split, shift["frechet"], shift["mahalanobis"], shift["mean_shift"])
+        del train_mm
+    except Exception as e:
+        logger.warning("Shift metrics failed: %s", e)
+
+    refit_data = None
+    if ec.refit_split:
+        if ec.refit_split == ec.split:
+            raise SystemExit("eval.refit_split must differ from eval.split (refitting on test data leaks)")
+        refit_data = open_split(eval_z_dir, ec.refit_split, ec.refit_max_docs, dc.in_memory, dc.data_device)
+
     assigner = None
     if cfg.clusters.source == "ret":
         assigner = build_assigner(cfg, split, torch.zeros(split.d), torch.ones(split.d), None, str(device))
@@ -127,12 +160,10 @@ def main(argv=None) -> None:
                 split.num_tokens, ks)
 
     results: dict[str, dict] = {}
-    for path in paths:
-        name = model_name(path)
+
+    def score(name: str, model, path: Path, family: str, analysis: bool) -> dict:
         t0 = time.time()
-        model, extra = load_forecaster(path, device)
-        r = {"path": str(path), "kind": model.kind, "family": family_of(name, model.kind),
-             "num_parameters": param_count(model)}
+        r = {"path": str(path), "kind": model.kind, "family": family, "num_parameters": param_count(model)}
         if not args.skip_onestep and 1 in model.available_ks([1]):
             one = evaluate(model, split, [1], max_k=1, stride=1, max_starts=None, batch_size=ec.batch_size,
                            exclude_prompt=dc.exclude_prompt, assigner=None, seed=ec.seed, device=device)
@@ -142,7 +173,8 @@ def main(argv=None) -> None:
                        batch_size=ec.batch_size, exclude_prompt=dc.exclude_prompt, assigner=assigner,
                        seed=ec.seed, device=device)
         r["horizon"] = summarize(hor)
-        if is_koopman(model) and not args.no_analysis and model.kind != "ulam":
+        r["useful_horizon"] = useful_horizon(r["horizon"], ec.useful_r2)
+        if analysis and is_koopman(model) and not args.no_analysis and model.kind != "ulam":
             try:
                 an = koopman_analysis(model, split, assigner, max_tokens=ec.analysis_max_tokens,
                                       n_modes=ec.n_slow_modes, exclude_prompt=dc.exclude_prompt, device=device,
@@ -160,13 +192,35 @@ def main(argv=None) -> None:
         logger.info("%-36s R2(1,all)=%s  %s  (%.0fs)", name,
                     f"{r.get('r2_onestep_allpairs', float('nan')):.4f}",
                     " ".join(f"k{k}={hor[k]['r2']:.3f}" for k in hor), r["eval_seconds"])
+        return r
+
+    for path in paths:
+        name = model_name(path)
+        model, extra = load_forecaster(path, device)
+        family = family_of(name, model.kind)
+        score(name, model, path, family, analysis=True)
+        if refit_data is not None and can_refit(model):
+            try:
+                new, info = refit_operator(model, refit_data, ridge=ec.refit_ridge, max_pairs=ec.refit_max_pairs,
+                                           exclude_prompt=dc.exclude_prompt, device=device, seed=ec.seed)
+                logger.info("  refit K for %s on %d pairs: spectral radius %.4f -> %.4f, ||dK||/||K|| = %.3f",
+                            name, info["pairs"], info["spectral_radius_before"], info["spectral_radius"],
+                            info["relative_change"])
+                score(f"refitK_{name}", new, path, family + "_refitK", analysis=False)["refit"] = info
+                del new
+            except Exception as e:  # a failed refit must not kill the evaluation
+                logger.warning("Refit failed for %s: %s", name, e)
         del model
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    meta = {"split": ec.split, "max_docs": ec.max_docs, "num_docs": split.num_docs, "num_tokens": split.num_tokens,
-            "horizons": ks, "stride": ec.stride, "max_starts": ec.max_starts, "exclude_prompt": dc.exclude_prompt,
-            "clusters": cfg.clusters.source}
+    meta = {"split": ec.split, "z_dir": str(eval_z_dir), "max_docs": ec.max_docs, "num_docs": split.num_docs,
+            "num_tokens": split.num_tokens, "horizons": ks, "stride": ec.stride, "max_starts": ec.max_starts,
+            "exclude_prompt": dc.exclude_prompt, "clusters": cfg.clusters.source, "shift": shift,
+            "useful_r2": ec.useful_r2,
+            "refit": ({"split": ec.refit_split, "max_docs": ec.refit_max_docs, "ridge": ec.refit_ridge,
+                       "num_docs": refit_data.num_docs, "num_tokens": refit_data.num_tokens}
+                      if refit_data is not None else None)}
     with open(out_dir / "results.json", "w") as f:
         json.dump(_clean({"meta": meta, "models": results}), f, indent=2)
 
@@ -182,14 +236,15 @@ def main(argv=None) -> None:
                         wr.writerow([name, r["family"], k, mname, row[mname]])
     cols = ["model", "family", "kind", "num_parameters", "r2_onestep_allpairs", "skill_onestep_allpairs"]
     cols += [f"r2_k{k}" for k in ks] + [f"skill_k{k}" for k in ks] + [f"cluster_acc_k{k}" for k in ks]
-    cols += ["spectral_radius", "residual_median"]
+    cols += ["useful_horizon", "spectral_radius", "residual_median"]
     with open(out_dir / "summary.csv", "w", newline="") as f:
         wr = csv.DictWriter(f, fieldnames=cols)
         wr.writeheader()
         for name, r in results.items():
             row = {"model": name, "family": r["family"], "kind": r["kind"], "num_parameters": r["num_parameters"],
                    "r2_onestep_allpairs": r.get("r2_onestep_allpairs"),
-                   "skill_onestep_allpairs": r.get("skill_onestep_allpairs")}
+                   "skill_onestep_allpairs": r.get("skill_onestep_allpairs"),
+                   "useful_horizon": r.get("useful_horizon")}
             for k in ks:
                 h = r["horizon"].get(str(k), {})
                 row[f"r2_k{k}"] = h.get("r2")
@@ -210,18 +265,38 @@ def main(argv=None) -> None:
             plot_metric_vs_k(results, "group_acc", out_dir / "group_acc_vs_k.png", f"group accuracy — {title}")
 
     show = [k for k in (1, 8, 32, 128) if k in ks]
+    kstar = f"k*(R²≥{ec.useful_r2:g})"
     hdr = f"| model | params | R²(1) all pairs | " + " | ".join(f"R²({k})" for k in show) + " | " + \
-          " | ".join(f"skill({k})" for k in show) + " |"
-    lines = [hdr, "|" + "---|" * (3 + 2 * len(show))]
+          " | ".join(f"skill({k})" for k in show) + f" | {kstar} |"
+    lines = [hdr, "|" + "---|" * (4 + 2 * len(show))]
+    f4 = lambda v: f"{v:.4f}" if isinstance(v, (int, float)) and v == v else "–"  # noqa: E731
     for name, r in sorted(results.items(), key=lambda kv: -(kv[1].get("r2_onestep_allpairs") or -9)):
         h = r["horizon"]
-        f4 = lambda v: f"{v:.4f}" if isinstance(v, (int, float)) and v == v else "–"  # noqa: E731
         lines.append(f"| {name} | {r['num_parameters']} | {f4(r.get('r2_onestep_allpairs'))} | "
                      + " | ".join(f4(h.get(str(k), {}).get("r2")) for k in show) + " | "
-                     + " | ".join(f4(h.get(str(k), {}).get("skill")) for k in show) + " |")
+                     + " | ".join(f4(h.get(str(k), {}).get("skill")) for k in show)
+                     + f" | {format_horizon(r.get('useful_horizon'))} |")
+    head = f"Eval data: {eval_z_dir}/{ec.split} ({split.num_docs} docs, {split.num_tokens} tokens)"
+    if shift is not None:
+        head += (f" — shift vs train: Fréchet/d = {shift['frechet']:.4f}, "
+                 f"Mahalanobis/d = {shift['mahalanobis']:.3f}")
     table = "\n".join(lines)
-    (out_dir / "summary.md").write_text(table + "\n")
-    print("\n" + table + "\n")
+    (out_dir / "summary.md").write_text(head + "\n\n" + table + "\n")
+    print("\n" + head + "\n\n" + table + "\n")
+
+    # mean ± std over seeds (groups with a single run are listed too, without a std)
+    agg = aggregate_seeds(results, show, ec.useful_r2)
+    slines = ["| model | seeds | R²(1) all pairs | " + " | ".join(f"R²({k})" for k in show) + f" | {kstar} |",
+              "|" + "---|" * (4 + len(show))]
+    for row in agg:
+        slines.append(
+            f"| {row['group']} | {','.join(str(s) for s in row['seeds'])} | "
+            f"{format_mean_std(row['r2_onestep_allpairs'], row['r2_onestep_allpairs_std'])} | "
+            + " | ".join(format_mean_std(row[f'r2_k{k}'], row[f'r2_k{k}_std']) for k in show)
+            + f" | {format_mean_std(row['useful_horizon'], row['useful_horizon_std'], 1)} |")
+    (out_dir / "summary_seeds.md").write_text(head + "\n\n" + "\n".join(slines) + "\n")
+    with open(out_dir / "summary_seeds.json", "w") as f:
+        json.dump(_clean(agg), f, indent=2)
     logger.info("Wrote %s", out_dir)
 
 

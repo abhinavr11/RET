@@ -17,6 +17,11 @@ Baselines (names in config ``baselines.run``):
     mlp                  closure-probe MLPs (hidden_dims x train_horizons); H=1 is the paper protocol,
                          H>1 trains through an H-step rollout (the fair multi-step competitor)
     direct               one MLP per horizon k, z_t -> z_{t+k}
+
+Seeds: with train.seed=S (S != 0) the randomized baselines (dmd, edmd, mlp, direct) are saved as
+<name>_sS, so they sit next to the seed-0 fits and eval_horizon.py averages them (summary_seeds.md):
+
+    python scripts/koopman/fit_baselines.py configs/koopman/gptoss20b.yaml train.seed=1 --only edmd,mlp,direct
 """
 from __future__ import annotations
 
@@ -63,7 +68,8 @@ def main(argv=None) -> None:
     exp_dir = Path(cfg.experiment_dir)
     base_dir = exp_dir / "baselines"
     base_dir.mkdir(parents=True, exist_ok=True)
-    save_koopman_config(cfg, exp_dir / "baselines_config.yaml")
+    sfx = f"_s{cfg.train.seed}" if cfg.train.seed else ""  # seed 0 keeps the original names
+    save_koopman_config(cfg, exp_dir / f"baselines_config{sfx}.yaml")
 
     train = open_split(dc.z_dir, dc.train_split, dc.max_train_docs, dc.in_memory, dc.data_device)
     val = open_split(dc.z_dir, dc.val_split, dc.max_val_docs, dc.in_memory, dc.data_device)
@@ -101,17 +107,17 @@ def main(argv=None) -> None:
     if "persistence" in todo and not exists("persistence"):
         finish("persistence", PersistenceForecaster(d).to(device).set_stats(mean, std))
 
-    if "dmd" in todo and not exists("dmd"):
+    if "dmd" in todo and not exists("dmd" + sfx):
         t0 = time.time()
         m = LinearKoopmanForecaster(d).to(device).set_stats(mean, std)
         info = fit_linear_koopman(m, train, ridge=bc.dmd_ridge, exclude_prompt=dc.exclude_prompt,
                                   max_pairs=bc.max_fit_pairs, device=device, seed=cfg.train.seed)
-        finish("dmd", m, info, t0)
+        finish("dmd" + sfx, m, info, t0)
 
     if "edmd" in todo:
         sample = None
         for spec in bc.edmd:
-            name = spec.name or f"edmd_{spec.features}{spec.num_features}"
+            name = (spec.name or f"edmd_{spec.features}{spec.num_features}") + sfx
             if exists(name):
                 continue
             t0 = time.time()
@@ -149,7 +155,7 @@ def main(argv=None) -> None:
         mc = bc.mlp
         for H in mc.train_horizons:
             for hdim in mc.hidden_dims:
-                name = f"mlp_h{hdim}_H{H}"
+                name = f"mlp_h{hdim}_H{H}{sfx}"
                 if exists(name):
                     continue
                 t0 = time.time()
@@ -160,14 +166,14 @@ def main(argv=None) -> None:
                                  device=device, seed=cfg.train.seed, label=name)
                 finish(name, m, {**info, "train_horizon": int(H), "hidden_dim": hdim}, t0)
 
-    if "direct" in todo and not exists("direct_mlp"):
+    if "direct" in todo and not exists("direct_mlp" + sfx):
         dcfg = bc.direct
         t0 = time.time()
         m = DirectMLPForecaster(d, dcfg.ks, dcfg.hidden_dim, dcfg.num_layers).to(device).set_stats(mean, std)
         info = train_direct(m, train, val, w=w, steps=dcfg.steps, batch_size=dcfg.batch_size, lr=dcfg.lr,
                             eval_every=dcfg.eval_every, patience=dcfg.patience, exclude_prompt=dc.exclude_prompt,
                             eval_max_starts=cfg.train.eval_max_starts, device=device, seed=cfg.train.seed)
-        finish("direct_mlp", m, info, t0)
+        finish("direct_mlp" + sfx, m, info, t0)
 
     if rows:
         header = f"{'val R2(k)':<40s} " + " ".join(f"{('k=' + str(k)):>8s}" for k in quick_ks)

@@ -121,6 +121,14 @@ class EvalCfg:
     seed: int = 0
     analysis_max_tokens: int = 200_000 # tokens used for slow-mode / residual analysis
     n_slow_modes: int = 16
+    # Out-of-distribution evaluation (see KOOPMAN.md, section 5)
+    z_dir: str | None = None           # read the eval split from here instead of data.z_dir
+    useful_r2: float = 0.5             # useful horizon = largest k with R^2(k) >= useful_r2
+    shift_max_tokens: int = 200_000    # tokens sampled from train and eval split for the shift metrics
+    refit_split: str | None = None     # also evaluate linear Koopman models with K refit on this split
+    refit_max_docs: int | None = 200   #   (of eval.z_dir, or data.z_dir); lifting and readout unchanged
+    refit_ridge: float = 1.0e-3        #   shrinkage toward the trained K, relative to mean diag(G^T G)
+    refit_max_pairs: int | None = 2_000_000
 
 
 @dataclass

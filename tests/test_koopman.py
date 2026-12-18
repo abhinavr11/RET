@@ -427,3 +427,95 @@ def test_forecaster_save_load_roundtrip(pipeline, synth_root):
         a, b = m1.predict(z0, ks), m2.predict(z0, ks)
         for k in ks:
             assert torch.allclose(a[k], b[k]), p
+
+
+# ---------------------------------------------------------------------------
+# OOD evaluation and seeds (koopman/ood.py, eval_horizon eval.z_dir / eval.refit_split, ood_summary)
+# ---------------------------------------------------------------------------
+
+def test_useful_horizon_and_seed_groups():
+    import math
+    from koopman.ood import aggregate_seeds, seed_group, useful_horizon
+
+    hor = {"1": {"r2": 0.9}, "2": {"r2": 0.7}, "4": {"r2": 0.3}, "8": {"r2": 0.1}}
+    # 0.5 is halfway between 0.7 (k=2) and 0.3 (k=4) -> log2 k = 1.5
+    assert useful_horizon(hor, 0.5) == pytest.approx(2 ** 1.5)
+    assert useful_horizon(hor, 0.95) == 0.0
+    assert math.isinf(useful_horizon(hor, 0.05))
+    assert useful_horizon({}, 0.5) is None
+
+    assert seed_group("N512_dense_linear_fixed_H32_s2") == ("N512_dense_linear_fixed_H32", 2)
+    assert seed_group("mlp_h512_H32") == ("mlp_h512_H32", 0)
+    assert seed_group("refitK_dmd_s1") == ("refitK_dmd", 1)
+
+    res = {n: {"family": "mlp", "r2_onestep_allpairs": v, "horizon": {"1": {"r2": v}, "8": {"r2": v - 0.2}}}
+           for n, v in (("mlp_h512_H1", 0.80), ("mlp_h512_H1_s1", 0.84), ("dmd", 0.7))}
+    rows = {r["group"]: r for r in aggregate_seeds(res, [1, 8])}
+    assert rows["mlp_h512_H1"]["n"] == 2 and rows["mlp_h512_H1"]["seeds"] == [0, 1]
+    assert rows["mlp_h512_H1"]["r2_k8"] == pytest.approx(0.62)
+    assert rows["mlp_h512_H1"]["r2_k8_std"] == pytest.approx(np.std([0.6, 0.64], ddof=1))
+    assert rows["dmd"]["n"] == 1 and rows["dmd"]["r2_k8_std"] is None
+
+
+def test_distribution_shift_detects_offset(synth_root, tmp_path):
+    from koopman.data import ZSplit
+    from koopman.ood import distribution_shift
+
+    train = ZSplit(synth_root / "z" / "train", in_memory=False)
+    same = distribution_shift(train, ZSplit(synth_root / "z" / "test"), max_tokens=5000)
+    docs = [synth_root_doc * 1.3 + 0.5 for synth_root_doc in
+            synthetic_docs(10, np.random.default_rng(7), np.eye(D))]
+    write_z_split(tmp_path / "shifted", docs)
+    moved = distribution_shift(train, ZSplit(tmp_path / "shifted"), max_tokens=5000)
+    assert same["frechet"] < 0.1 and 0.5 < same["mahalanobis"] < 2.0, same
+    assert moved["frechet"] > 5 * same["frechet"] and moved["mahalanobis"] > 2 * same["mahalanobis"], moved
+
+
+@pytest.fixture(scope="module")
+def ood_eval(pipeline, synth_root):
+    """An affine-shifted copy of the synthetic system (only the constant term of the dynamics changes),
+    a seed-1 baseline, and eval_horizon on the shifted split with K refit on its val split."""
+    rng = np.random.default_rng(11)
+    mix = np.linalg.qr(np.random.default_rng(0).normal(size=(D, D)))[0]  # same mixing as synth_root
+    for split, n in (("val", 10), ("test", 10)):
+        write_z_split(synth_root / "z_ood" / "shift" / split,
+                      [x * 1.3 + 2.0 for x in synthetic_docs(n, rng, mix)])
+    cfg = str(synth_root / "cfg.yaml")
+    run_script("fit_baselines.py", cfg, "train.seed=1", "--only", "mlp,dmd")
+    run_script("eval_horizon.py", cfg, f"eval.z_dir={synth_root / 'z_ood' / 'shift'}", "eval.refit_split=val",
+               "--tag", "shift", "--no-analysis")
+    with open(synth_root / "exp" / "eval" / "test_shift" / "results.json") as f:
+        return json.load(f)
+
+
+def test_ood_eval_refit_and_shift(ood_eval, synth_root):
+    m, meta = ood_eval["models"], ood_eval["meta"]
+    assert meta["z_dir"].endswith("shift") and meta["refit"]["split"] == "val"
+    assert meta["shift"]["frechet"] > 0.1, meta["shift"]
+    # every model with a free linear K got a refit copy (also the MLP-decoder variant: K and the
+    # lifting are linear/fixed there too); blockdiag and the nonlinear forecasters did not
+    for name in ("dense", "lstsq", "mlpdec", "dmd", "dmd_s1", "edmd_rff64"):
+        assert f"refitK_{name}" in m, sorted(m)
+        assert "refit" in m[f"refitK_{name}"]
+    assert not any(n.startswith("refitK_") and n[7:] in ("blockdiag", "direct_mlp", "mlp_h32_H1", "ret_T", "ulam_kmeans8")
+                   for n in m)
+    # the shift only moves the constant term, which a refit of K absorbs
+    assert m["refitK_dmd"]["r2_onestep_allpairs"] > m["dmd"]["r2_onestep_allpairs"] + 0.02
+    assert m["refitK_dense"]["r2_onestep_allpairs"] > m["dense"]["r2_onestep_allpairs"]
+    out = synth_root / "exp" / "eval" / "test_shift"
+    for f in ("summary.md", "summary_seeds.md", "summary_seeds.json", "r2_vs_k.png"):
+        assert (out / f).exists(), f
+    groups = {g["group"]: g for g in json.loads((out / "summary_seeds.json").read_text())}
+    assert groups["mlp_h32_H1"]["seeds"] == [0, 1] and groups["dmd"]["seeds"] == [0, 1]
+    assert "k*(R²≥0.5)" in (out / "summary.md").read_text()
+
+
+def test_ood_summary(ood_eval, synth_root):
+    run_script("ood_summary.py", str(synth_root / "cfg.yaml"), "--tags", "shift", "missing_tag",
+               "--models", "dense", "refitK_dense", "dmd", "mlp_h32_H1", "persistence")
+    out = synth_root / "exp" / "eval" / "ood"
+    for f in ("ood_summary.md", "ood_summary.json", "ood_r2_vs_k.png", "ood_horizon_vs_shift.png"):
+        assert (out / f).exists(), f
+    js = json.loads((out / "ood_summary.json").read_text())
+    assert [lv["tag"] for lv in js["levels"]] == ["id", "shift"]
+    assert js["levels"][1]["groups"]["refitK_dense"] is not None

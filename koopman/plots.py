@@ -47,9 +47,12 @@ def plot_metric_vs_k(results: dict, metric: str, path: Path, title: str, ylim=No
         fam = r.get("family", "other")
         i = n_in_family.get(fam, 0)
         n_in_family[fam] = i + 1
-        style = dict(FAMILY_STYLE.get(fam, {}))
+        base = fam[: -len("_refitK")] if fam.endswith("_refitK") else fam
+        style = dict(FAMILY_STYLE.get(base, {}))
         style.setdefault("lw", 1.2)
-        if "ls" not in FAMILY_STYLE.get(fam, {}):
+        if base != fam:  # K refit on new data: same colour as the original, thin dotted line
+            style.update(ls=":", lw=1.0)
+        elif "ls" not in FAMILY_STYLE.get(fam, {}):
             style["ls"] = LINESTYLES[i % len(LINESTYLES)]
         ax.plot(ks, ys, marker=MARKERS[i % len(MARKERS)], ms=3.5, label=name, alpha=0.9, **style)
     ax.set_xscale("log", base=2)
