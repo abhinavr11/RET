@@ -16,6 +16,7 @@
 #   OOD_DATA [data/ood]                       ZROOT [<data.z_dir>_ood]
 #   SEEDS ["1 2"]  NS ["256 512 1024"]  HS ["1 8 32"]   (extra seeds; seed 0 already exists)
 #   PY [python]    VLLM_PY [~/venvs/vllm/bin/python]    FORCE_EVAL [0: skip evals already written]
+#   GEN_ARGS [""]  extra prepare_ood.py flags, e.g. "--gpu-memory-utilization 0.7 --max-num-seqs 128"
 set -euo pipefail
 
 STAGE=${1:?usage: run_ood.sh data|export|seeds|eval|summary|all}
@@ -29,6 +30,7 @@ HS=${HS:-"1 8 32"}
 PY=${PY:-python}
 VLLM_PY=${VLLM_PY:-$HOME/venvs/vllm/bin/python}
 FORCE_EVAL=${FORCE_EVAL:-0}
+GEN_ARGS=${GEN_ARGS:-}
 
 cfg_get() {  # dotted key from the Koopman config
   $PY -c "import yaml,sys; c=yaml.safe_load(open(sys.argv[1])) or {}
@@ -45,7 +47,7 @@ stage_data() {
     echo "[ood] VLLM_PY=$VLLM_PY not found (python of the environment with vllm installed)" >&2
     exit 1
   fi
-  "$VLLM_PY" scripts/koopman/prepare_ood.py --out-dir "$OOD_DATA" --sets $SETS
+  "$VLLM_PY" scripts/koopman/prepare_ood.py --out-dir "$OOD_DATA" --sets $SETS $GEN_ARGS
 }
 
 stage_export() {

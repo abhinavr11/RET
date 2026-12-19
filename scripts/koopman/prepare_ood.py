@@ -158,29 +158,38 @@ def tinystories_rows(n: dict[str, int], seed: int) -> dict[str, dict[str, list]]
             for split in SPLITS}
 
 
-def save_set(out_dir: Path, name: str, rows_by_split: dict[str, dict[str, list]], info: dict) -> None:
+def save_split(out_dir: Path, name: str, split: str, rows: dict[str, list], info: dict) -> None:
+    """Write one split right away (so a crash later keeps it) and merge its stats into <set>/info.json."""
     from datasets import Dataset
-    summary = {"set": name, **info, "splits": {}}
+    ds = Dataset.from_dict(rows)
+    path = out_dir / name / split
+    path.mkdir(parents=True, exist_ok=True)
+    ds.save_to_disk(str(path))
+    chars = [len(t) for t in rows.get("generation_raw", rows["text"])]
+    s = {"num_docs": len(ds), "mean_chars": float(np.mean(chars)) if chars else 0.0,
+         "sources": dict(Counter(rows["source"]).most_common(12))}
+    if "finish_reason" in rows:
+        s["truncated_fraction"] = float(np.mean([r == "length" for r in rows["finish_reason"]]))
+    if "prompt_length" in rows:
+        s["mean_prompt_length"] = float(np.mean(rows["prompt_length"]))
+    info_path = out_dir / name / "info.json"
+    old = json.loads(info_path.read_text()) if info_path.exists() else {}
+    summary = {"set": name, **info, "splits": {**old.get("splits", {}), split: s}}
+    info_path.write_text(json.dumps(summary, indent=2))
+    logger.info("%s/%s: %d docs -> %s", name, split, len(ds), path)
+
+
+def save_set(out_dir: Path, name: str, rows_by_split: dict[str, dict[str, list]], info: dict) -> None:
     for split, rows in rows_by_split.items():
-        ds = Dataset.from_dict(rows)
-        path = out_dir / name / split
-        path.mkdir(parents=True, exist_ok=True)
-        ds.save_to_disk(str(path))
-        chars = [len(t) for t in rows.get("generation_raw", rows["text"])]
-        s = {"num_docs": len(ds), "mean_chars": float(np.mean(chars)) if chars else 0.0,
-             "sources": dict(Counter(rows["source"]).most_common(12))}
-        if "finish_reason" in rows:
-            s["truncated_fraction"] = float(np.mean([r == "length" for r in rows["finish_reason"]]))
-        if "prompt_length" in rows:
-            s["mean_prompt_length"] = float(np.mean(rows["prompt_length"]))
-        summary["splits"][split] = s
-        logger.info("%s/%s: %d docs -> %s", name, split, len(ds), path)
-    with open(out_dir / name / "info.json", "w") as f:
-        json.dump(summary, f, indent=2)
+        save_split(out_dir, name, split, rows, info)
+
+
+def split_done(out_dir: Path, name: str, split: str) -> bool:
+    return (out_dir / name / split / "dataset_info.json").exists()
 
 
 def done(out_dir: Path, name: str) -> bool:
-    return all((out_dir / name / s / "dataset_info.json").exists() for s in SPLITS)
+    return all(split_done(out_dir, name, s) for s in SPLITS)
 
 
 def main(argv=None) -> None:
@@ -195,6 +204,11 @@ def main(argv=None) -> None:
     p.add_argument("--max-new-tokens", type=int, default=2048, help="same as level 0")
     p.add_argument("--seed", type=int, default=42, help="42 = the level-0 NuminaMath test problems")
     p.add_argument("--system-message", default="You are a helpful assistant.")
+    p.add_argument("--tensor-parallel-size", type=int, default=0, help="0 = all visible GPUs (as level 0)")
+    # vLLM's default (0.9 of the GPU) left too little room for the attention workspace on one GH200 -> CUDA OOM
+    p.add_argument("--gpu-memory-utilization", type=float, default=0.80)
+    p.add_argument("--max-num-seqs", type=int, default=256, help="concurrent sequences in the vLLM batch")
+    p.add_argument("--max-model-len", type=int, default=8192, help="prompt + max_new_tokens must fit")
     p.add_argument("--overwrite", action="store_true")
     args = p.parse_args(argv)
 
@@ -215,17 +229,28 @@ def main(argv=None) -> None:
 
     gen_todo = [s for s in todo if s in GEN_SETS]
     if gen_todo:
+        import torch
         from vllm import LLM
-        llm = LLM(model=args.model, tensor_parallel_size=1, trust_remote_code=True, seed=args.seed)
+        tp = args.tensor_parallel_size if args.tensor_parallel_size > 0 else max(torch.cuda.device_count(), 1)
+        logger.info("Loading %s with vLLM (tp=%d, gpu_memory_utilization=%.2f, max_num_seqs=%d, max_model_len=%d)",
+                    args.model, tp, args.gpu_memory_utilization, args.max_num_seqs, args.max_model_len)
+        llm = LLM(model=args.model, tensor_parallel_size=tp, trust_remote_code=True, seed=args.seed,
+                  gpu_memory_utilization=args.gpu_memory_utilization, max_num_seqs=args.max_num_seqs,
+                  max_model_len=args.max_model_len)
         for name in gen_todo:
             spec = GEN_SETS[name]
             items = numina if spec["source"] == "numina" else mmlu_items(n, args.seed)
-            rows = {split: generate_rows(llm, tokenizer, items[split], system=args.system_message,
-                                         effort=spec["reasoning_effort"], temperature=spec["temperature"],
-                                         max_new_tokens=args.max_new_tokens, seed=args.seed)
-                    for split in SPLITS}
-            save_set(out_dir, name, rows, {"model": args.model, "max_new_tokens": args.max_new_tokens,
-                                           "seed": args.seed, "system_message": args.system_message, **spec})
+            info = {"model": args.model, "max_new_tokens": args.max_new_tokens, "seed": args.seed,
+                    "system_message": args.system_message, **spec}
+            for split in SPLITS:
+                if split_done(out_dir, name, split) and not args.overwrite:
+                    logger.info("%s/%s already built", name, split)
+                    continue
+                logger.info("%s/%s: generating %d completions", name, split, len(items[split]))
+                rows = generate_rows(llm, tokenizer, items[split], system=args.system_message,
+                                     effort=spec["reasoning_effort"], temperature=spec["temperature"],
+                                     max_new_tokens=args.max_new_tokens, seed=args.seed)
+                save_split(out_dir, name, split, rows, info)
 
     if "numina_ref" in todo:
         rows = {split: reference_rows(tokenizer, numina[split], system=args.system_message, effort="medium")
