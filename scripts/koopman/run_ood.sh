@@ -16,6 +16,7 @@
 #   OOD_DATA [data/ood]                       ZROOT [<data.z_dir>_ood]
 #   SEEDS ["1 2"]  NS ["256 512 1024"]  HS ["1 8 32"]   (extra seeds; seed 0 already exists)
 #   PY [python]    VLLM_PY [~/venvs/vllm/bin/python]    FORCE_EVAL [0: skip evals already written]
+#   GEN_ONLY [1]   score tokens after the prompt only -> eval/<split>_gen_*, eval/ood_gen (0: all tokens -> eval/ood)
 #   GEN_ARGS [""]  extra prepare_ood.py flags, e.g. "--gpu-memory-utilization 0.7 --max-num-seqs 128"
 set -euo pipefail
 
@@ -31,6 +32,8 @@ PY=${PY:-python}
 VLLM_PY=${VLLM_PY:-$HOME/venvs/vllm/bin/python}
 FORCE_EVAL=${FORCE_EVAL:-0}
 GEN_ARGS=${GEN_ARGS:-}
+GEN_ONLY=${GEN_ONLY:-1}
+if [ "$GEN_ONLY" = 1 ]; then PFX=gen_; ID_TAG=gen_id; EXCL=true; else PFX=""; ID_TAG=""; EXCL=false; fi
 
 cfg_get() {  # dotted key from the Koopman config
   $PY -c "import yaml,sys; c=yaml.safe_load(open(sys.argv[1])) or {}
@@ -82,18 +85,18 @@ run_eval() {  # run_eval <tag or ""> [overrides / flags ...]
     return
   fi
   echo "[ood] $(date '+%F %T') eval ${tag:-level 0}"
-  $PY scripts/koopman/eval_horizon.py "$CFG" "$@" ${tag:+--tag "$tag"}
+  $PY scripts/koopman/eval_horizon.py "$CFG" "data.exclude_prompt=$EXCL" "$@" ${tag:+--tag "$tag"}
 }
 
 stage_summary() {
-  $PY scripts/koopman/ood_summary.py "$CFG" --tags $SETS
+  $PY scripts/koopman/ood_summary.py "$CFG" --prefix "$PFX" --tags $SETS
 }
 
 stage_eval() {
-  run_eval ""                                             # level 0: every model and seed, spectrum analysis
-  run_eval idrefit eval.refit_split=val --no-analysis     # control: K refit on 200 in-distribution val docs
+  run_eval "$ID_TAG"                                          # level 0: every model and seed, spectrum analysis
+  run_eval "${PFX}idrefit" eval.refit_split=val --no-analysis # control: K refit on 200 in-distribution val docs
   for s in $SETS; do
-    run_eval "$s" "eval.z_dir=$ZROOT/$s" eval.refit_split=val --no-analysis
+    run_eval "$PFX$s" "eval.z_dir=$ZROOT/$s" eval.refit_split=val --no-analysis
   done
   stage_summary
 }

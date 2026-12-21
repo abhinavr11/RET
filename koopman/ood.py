@@ -28,17 +28,27 @@ def _sqrtm_psd(m: torch.Tensor) -> torch.Tensor:
     return (v * w.clamp_min(0).sqrt()) @ v.T
 
 
+def _sample_z(split: ZSplit, n: int, seed: int, exclude_prompt: bool) -> torch.Tensor:
+    if not exclude_prompt:
+        return split.sample_tokens(n, seed=seed)
+    idx = WindowIndex(split, 0, exclude_prompt=True)
+    return split.gather(idx.sample(min(n, idx.total), np.random.default_rng(seed)), [0])[:, 0]
+
+
 @torch.no_grad()
-def distribution_shift(train: ZSplit, other: ZSplit, *, max_tokens: int = 200_000, seed: int = 0) -> dict:
+def distribution_shift(train: ZSplit, other: ZSplit, *, max_tokens: int = 200_000, seed: int = 0,
+                       exclude_prompt: bool = False) -> dict:
     """Shift of ``other``'s z distribution relative to ``train`` (both standardized with train stats).
 
     frechet      Frechet distance between Gaussian fits, / d  (0 = same mean and covariance)
     mahalanobis  mean squared Mahalanobis distance of ``other`` tokens under the train Gaussian, / d
                  (about 1 for in-distribution data)
     mean_shift   ||mu_other - mu_train||^2 / d
+
+    With ``exclude_prompt`` only tokens at or after each document's prompt_length are sampled.
     """
-    a = train.sample_tokens(max_tokens, seed=seed).double().cpu()
-    b = other.sample_tokens(max_tokens, seed=seed + 1).double().cpu()
+    a = _sample_z(train, max_tokens, seed, exclude_prompt).double().cpu()
+    b = _sample_z(other, max_tokens, seed + 1, exclude_prompt).double().cpu()
     mu, sd = a.mean(0), a.std(0).clamp_min(1e-8)
     a, b = (a - mu) / sd, (b - mu) / sd
     d = a.shape[1]
@@ -198,6 +208,7 @@ def aggregate_seeds(results: dict, ks: list[int], threshold: float = 0.5) -> lis
         series = {"r2_onestep_allpairs": vals(lambda r: r.get("r2_onestep_allpairs"))}
         for k in ks:
             series[f"r2_k{k}"] = vals(lambda r, k=k: r["horizon"].get(str(k), {}).get("r2"))
+            series[f"mse_k{k}"] = vals(lambda r, k=k: r["horizon"].get(str(k), {}).get("mse"))
         hz = [useful_horizon(results[n]["horizon"], threshold) for n in names]
         hz = [h for h in hz if h is not None]
         series["useful_horizon"] = hz

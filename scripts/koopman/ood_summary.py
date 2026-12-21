@@ -11,6 +11,9 @@ exists, else test) and writes <experiment_dir>/eval/ood/:
 
     python scripts/koopman/ood_summary.py configs/koopman/gptoss20b.yaml \\
         --tags numina_high numina_t1 mmlu numina_ref tinystories
+
+``--prefix gen_`` reads eval/test_gen_<tag> (level 0 = test_gen_idrefit or test_gen_id) and writes
+eval/ood_gen/: the same ladder scored on tokens after the prompt only.
 """
 from __future__ import annotations
 
@@ -73,6 +76,7 @@ def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_config_args(p)
     p.add_argument("--tags", nargs="+", default=["numina_high", "numina_t1", "mmlu", "numina_ref", "tinystories"])
+    p.add_argument("--prefix", default="", help="prefix of the eval tags, e.g. gen_ for prompt-excluded evals")
     p.add_argument("--models", nargs="*", default=None,
                    help="seed groups to show (default: best deep Koopman on level 0 by R^2(32), its refitK "
                         "version, and " + ", ".join(DEFAULT_MODELS) + ")")
@@ -82,10 +86,12 @@ def main(argv=None) -> None:
     split = cfg.eval.split
 
     levels: list[tuple[str, dict]] = []
-    id_dir = ev / f"{split}_idrefit" if (ev / f"{split}_idrefit" / "results.json").exists() else ev / split
+    id_dir = ev / f"{split}_{args.prefix}idrefit"
+    if not (id_dir / "results.json").exists():
+        id_dir = ev / (f"{split}_{args.prefix}id" if args.prefix else split)
     levels.append(("id", load_level(id_dir)))
     for t in args.tags:
-        d = ev / f"{split}_{t}"
+        d = ev / f"{split}_{args.prefix}{t}"
         if (d / "results.json").exists():
             levels.append((t, load_level(d)))
         else:
@@ -99,13 +105,17 @@ def main(argv=None) -> None:
         models += [m for m in DEFAULT_MODELS if m in groups0]
         models += [f"refitK_{m}" for m in ("edmd_rff2048",) if f"refitK_{m}" in groups0]
 
-    out = ev / "ood"
+    out = ev / ("ood" + (f"_{args.prefix.strip('_')}" if args.prefix else ""))
     out.mkdir(parents=True, exist_ok=True)
     label = lambda t: LABELS.get(t, t)  # noqa: E731
 
     lines = ["# Koopman forecasting under distribution shift", "",
              "Frozen RET encoder and forecasters (fitted on level 0 only). Values are mean ± std over seeds where "
              "several exist. `refitK_*` = K refit on 200 documents of the same level, lifting unchanged.", "",
+             ("Scored on tokens after the prompt only." if levels[0][1]["meta"].get("exclude_prompt") else
+              "**Prompt tokens are scored too**: the fixed chat header is easy to predict and is a larger share of "
+              "short documents, which inflates the levels with short documents."), "",
+             "R² is relative to each level's own variance, so compare levels with the error tables at the end.", "",
              "## Shift of the z distribution from training", "",
              "| level | docs | tokens | Fréchet/d | Mahalanobis/d |", "|---|---|---|---|---|"]
     for t, L in levels:
@@ -123,6 +133,16 @@ def main(argv=None) -> None:
             for mname in models:
                 g = L["groups"].get(mname)
                 cells.append(format_mean_std(g.get(key), g.get(key + "_std"), dg) if g else "–")
+            lines.append(f"| {label(t)} | " + " | ".join(cells) + " |")
+    for k in (8, 32):
+        lines += ["", f"## squared error at k={k}, relative to the same model on level 0", "",
+                  "| level | " + " | ".join(models) + " |", "|---|" + "---|" * len(models)]
+        for t, L in levels:
+            cells = []
+            for mname in models:
+                e = (L["groups"].get(mname) or {}).get(f"mse_k{k}")
+                e0 = (groups0.get(mname) or {}).get(f"mse_k{k}")
+                cells.append(f"{e / e0:.2f}×" if e is not None and e0 else "–")
             lines.append(f"| {label(t)} | " + " | ".join(cells) + " |")
     (out / "ood_summary.md").write_text("\n".join(lines) + "\n")
     with open(out / "ood_summary.json", "w") as fjs:

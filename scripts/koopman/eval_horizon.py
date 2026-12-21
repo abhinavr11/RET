@@ -117,11 +117,17 @@ def main(argv=None) -> None:
 
     eval_z_dir = ec.z_dir or dc.z_dir
     split = open_split(eval_z_dir, ec.split, ec.max_docs, dc.in_memory, dc.data_device)
+    if dc.exclude_prompt and not split.prompt_lengths.any():
+        raise SystemExit(f"data.exclude_prompt=true, but every prompt length in {eval_z_dir}/{ec.split} is 0, so "
+                         "prompt tokens would still be scored. Re-export it from data with a prompt_length column.")
 
     shift = None
     try:  # the shift metrics must never kill the evaluation
         train_mm = open_split(dc.z_dir, dc.train_split, dc.max_train_docs, False, "cpu")
-        shift = distribution_shift(train_mm, split, max_tokens=ec.shift_max_tokens, seed=ec.seed)
+        if dc.exclude_prompt and not train_mm.prompt_lengths.any():
+            logger.warning("Train prompt lengths are all 0: the shift reference includes prompt tokens")
+        shift = distribution_shift(train_mm, split, max_tokens=ec.shift_max_tokens, seed=ec.seed,
+                                   exclude_prompt=dc.exclude_prompt)
         logger.info("Shift of %s/%s vs train: frechet/d=%.4f mahalanobis/d=%.3f mean_shift/d=%.4f", eval_z_dir,
                     ec.split, shift["frechet"], shift["mahalanobis"], shift["mean_shift"])
         del train_mm
@@ -216,7 +222,8 @@ def main(argv=None) -> None:
 
     meta = {"split": ec.split, "z_dir": str(eval_z_dir), "max_docs": ec.max_docs, "num_docs": split.num_docs,
             "num_tokens": split.num_tokens, "horizons": ks, "stride": ec.stride, "max_starts": ec.max_starts,
-            "exclude_prompt": dc.exclude_prompt, "clusters": cfg.clusters.source, "shift": shift,
+            "exclude_prompt": dc.exclude_prompt, "mean_prompt_length": float(split.prompt_lengths.mean()),
+            "clusters": cfg.clusters.source, "shift": shift,
             "useful_r2": ec.useful_r2,
             "refit": ({"split": ec.refit_split, "max_docs": ec.refit_max_docs, "ridge": ec.refit_ridge,
                        "num_docs": refit_data.num_docs, "num_tokens": refit_data.num_tokens}
@@ -276,7 +283,8 @@ def main(argv=None) -> None:
                      + " | ".join(f4(h.get(str(k), {}).get("r2")) for k in show) + " | "
                      + " | ".join(f4(h.get(str(k), {}).get("skill")) for k in show)
                      + f" | {format_horizon(r.get('useful_horizon'))} |")
-    head = f"Eval data: {eval_z_dir}/{ec.split} ({split.num_docs} docs, {split.num_tokens} tokens)"
+    head = f"Eval data: {eval_z_dir}/{ec.split} ({split.num_docs} docs, {split.num_tokens} tokens" + \
+           (", generated tokens only)" if dc.exclude_prompt else ", prompt tokens included)")
     if shift is not None:
         head += (f" — shift vs train: Fréchet/d = {shift['frechet']:.4f}, "
                  f"Mahalanobis/d = {shift['mahalanobis']:.3f}")

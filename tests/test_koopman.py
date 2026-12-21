@@ -470,6 +470,17 @@ def test_distribution_shift_detects_offset(synth_root, tmp_path):
     assert same["frechet"] < 0.1 and 0.5 < same["mahalanobis"] < 2.0, same
     assert moved["frechet"] > 5 * same["frechet"] and moved["mahalanobis"] > 2 * same["mahalanobis"], moved
 
+    # an outlying 40-token "prompt" on in-distribution docs: only visible when prompts are included
+    mix = np.linalg.qr(np.random.default_rng(0).normal(size=(D, D)))[0]  # same mixing as synth_root
+    docs = synthetic_docs(30, np.random.default_rng(8), mix)
+    for x in docs:
+        x[:40] += 10.0
+    write_z_split(tmp_path / "header", docs, prompt_lengths=[40] * len(docs))
+    header = ZSplit(tmp_path / "header")
+    with_prompt = distribution_shift(train, header, max_tokens=5000)
+    without = distribution_shift(train, header, max_tokens=5000, exclude_prompt=True)
+    assert with_prompt["frechet"] > 5 * without["frechet"], (with_prompt, without)
+
 
 @pytest.fixture(scope="module")
 def ood_eval(pipeline, synth_root):
@@ -479,7 +490,7 @@ def ood_eval(pipeline, synth_root):
     mix = np.linalg.qr(np.random.default_rng(0).normal(size=(D, D)))[0]  # same mixing as synth_root
     for split, n in (("val", 10), ("test", 10)):
         write_z_split(synth_root / "z_ood" / "shift" / split,
-                      [x * 1.3 + 2.0 for x in synthetic_docs(n, rng, mix)])
+                      [x * 1.3 + 2.0 for x in synthetic_docs(n, rng, mix)], prompt_lengths=[30] * n)
     cfg = str(synth_root / "cfg.yaml")
     run_script("fit_baselines.py", cfg, "train.seed=1", "--only", "mlp,dmd")
     run_script("eval_horizon.py", cfg, f"eval.z_dir={synth_root / 'z_ood' / 'shift'}", "eval.refit_split=val",
@@ -519,3 +530,25 @@ def test_ood_summary(ood_eval, synth_root):
     js = json.loads((out / "ood_summary.json").read_text())
     assert [lv["tag"] for lv in js["levels"]] == ["id", "shift"]
     assert js["levels"][1]["groups"]["refitK_dense"] is not None
+
+
+def test_generated_tokens_only(ood_eval, synth_root):
+    """data.exclude_prompt drops the prompt starts, refuses data without prompt lengths, and feeds --prefix gen_."""
+    cfg, exp = str(synth_root / "cfg.yaml"), synth_root / "exp"
+    dmd = ["--no-analysis", "--models", str(exp / "baselines" / "dmd")]
+    full = ["data.exclude_prompt=true", "eval.max_starts=null"]
+    ood = f"eval.z_dir={synth_root / 'z_ood' / 'shift'}"
+    run_script("eval_horizon.py", cfg, *full, "--tag", "gen_id", *dmd)
+    run_script("eval_horizon.py", cfg, *full, ood, "--tag", "gen_shift", *dmd)
+    run_script("eval_horizon.py", cfg, "eval.max_starts=null", ood, "--tag", "all_shift", *dmd)
+    res = {t: json.loads((exp / "eval" / f"test_{t}" / "results.json").read_text()) for t in ("gen_shift", "all_shift")}
+    n = {t: r["models"]["dmd"]["horizon"]["1"]["n"] for t, r in res.items()}
+    assert n["all_shift"] - n["gen_shift"] == 10 * 30  # 10 docs x 30 prompt tokens
+    assert res["gen_shift"]["meta"]["exclude_prompt"] and res["gen_shift"]["meta"]["mean_prompt_length"] == 30
+
+    run_script("ood_summary.py", cfg, "--prefix", "gen_", "--tags", "shift", "--models", "dmd")
+    text = (exp / "eval" / "ood_gen" / "ood_summary.md").read_text()
+    assert "after the prompt only" in text and "relative to the same model on level 0" in text and "1.00×" in text
+
+    with pytest.raises(AssertionError, match="every prompt length"):
+        run_script("eval_horizon.py", cfg, *full, "eval.split=val", "--tag", "gen_bad", *dmd)  # val has no prompt lengths

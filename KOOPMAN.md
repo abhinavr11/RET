@@ -187,8 +187,16 @@ What is new in the evaluation (`eval_horizon.py`):
 - **`summary_seeds.md`**: mean ± std over runs whose names differ only in `_s<seed>`.
   - Baselines fitted with `train.seed=S` (S ≠ 0) are saved as `<name>_sS`.
 
-`ood_summary.py` writes everything to `eval/ood/`:
-- `ood_summary.md`: shift per level, then R²(1/8/32/128) and k\* per level and model.
+By default `run_ood.sh eval` scores only tokens after the prompt (`GEN_ONLY=1`, i.e.
+`data.exclude_prompt=true`). Every document starts with the same chat header, which is trivial to
+predict and makes up a larger share of short documents, so scoring it inflates the short-document
+levels. Results go to `eval/test_gen_*` and `eval/ood_gen/`. `GEN_ONLY=0` scores all tokens and
+writes `eval/test*` and `eval/ood/`.
+
+`ood_summary.py` writes everything to `eval/ood_gen/` (or `eval/ood/`):
+- `ood_summary.md`: shift per level, then R²(1/8/32/128) and k\* per level and model, then the
+  squared error relative to level 0. R² is normalized by each level's own variance, so use the
+  error tables to compare levels.
 - `ood_r2_vs_k.png`: one panel per level.
 - `ood_horizon_vs_shift.png`: k\* against the Fréchet shift.
 
