@@ -15,6 +15,8 @@ koopman/                     library
   baselines.py               closed-form fits (DMD/EDMD/Ulam) and MLP training loops
   train_koopman.py           deep Koopman training loop
   metrics.py                 pooled R² (same definition as the closure probes), skill, cluster accuracy
+  steering.py                steering hook, streaming RET encoder, steered generation
+  control.py                 fit of B, held-out tests, reachability, feedback control
   analysis.py, plots.py      spectrum, slow modes vs cluster groups, linearity residual, figures
 scripts/koopman/
   export_z.py                Phase 1   z trajectories from a RET checkpoint
@@ -22,9 +24,10 @@ scripts/koopman/
   train.py, sweep.sh         Phase 3
   eval_horizon.py            Phase 4 (also OOD: eval.z_dir, eval.refit_split)
   prepare_ood.py, run_ood.sh, ood_summary.py   Phase 5: OOD ladder + seeds
+  steer_excite.py, fit_control.py, steer_closed_loop.py, run_control.sh   Phase 6: steering as control
   koopman.sbatch             Slurm template
 configs/koopman/{gptoss20b,pythia160m}.yaml
-tests/test_koopman.py
+tests/test_koopman.py, tests/test_control.py
 ```
 
 No new dependencies: everything runs in the existing RET environment. The scripts add the repo
@@ -203,6 +206,59 @@ writes `eval/test*` and `eval/ood/`.
 By default it shows:
 - the best deep Koopman run at level 0 (by R²(32)) and its refit;
 - `direct_mlp`, `mlp_h512_H1`, `mlp_h512_H32`, `edmd_rff2048`, `dmd` and persistence.
+
+## 6. Steering as a control input
+
+The hidden state is edited at the output of layer 11 while GPT-OSS generates, and the edit becomes an
+input to the linear model:
+
+```
+h_t -> h_t + V u_t              g(z_{t+1}) = K g(z_t) + B u_t
+```
+
+- **V** (d_h × 20): 16 directions that separate the behaviour clusters (top singular vectors of the
+  cluster means of h) and 4 random directions as a control. All are scaled to the typical ‖h‖, so
+  ‖u‖ = 0.25 is an edit of 25% of ‖h‖.
+- **K, the lifting and the readout stay frozen.** Only B (512 × 20) is fitted.
+- **z is measured on the generated text, without the edit.** Layers up to 11 never see the edit, only
+  the tokens it causes. A change in z is therefore a change in behaviour, and u_t acts on z_{t+1} at
+  the earliest.
+
+`scripts/koopman/run_control.sh` runs three stages on one GPU. Finished work is skipped, so the same
+command can be resubmitted after a timeout:
+
+```bash
+bash scripts/koopman/run_control.sh excite      # steer_excite.py: random inputs, 1536 val + 512 test prompts
+bash scripts/koopman/run_control.sh fit         # fit_control.py: fit B, held-out tests, reachability
+bash scripts/koopman/run_control.sh closedloop  # steer_closed_loop.py: steer to target clusters
+bash scripts/koopman/run_control.sh all
+```
+
+Everything goes to `<experiment_dir>/control/`. Finished shards are reused as they are, so move that
+folder away before running `excite` with different generation settings.
+
+**`control_fit.md`, `steering_response.png`, `reachable_directions.png`**
+- **Slope at horizon k**: measured divided by predicted effect of steering k tokens later, on held-out
+  prompts. 1 means that K carries the effect forward as predicted. 0 means there is no such effect.
+  B is fitted on rollouts of 16 tokens, so k = 32 is beyond what it was fitted on.
+- **Edit as an input vs as a jump of z**: compares B u_t with simply applying K to the z that the
+  encoder gives when it sees the edited h.
+- **Reachability**: how many directions of z can be moved within 16 tokens, in natural standard
+  deviations. The noise level comes from refitting B with the sign of u flipped for random documents.
+- **Transitions**: whether cluster changes that need little steering energy are also the ones that
+  happen often by themselves.
+- **Cost**: NLL of the steered text under the unsteered model.
+
+**`closed_loop.md`, `closed_loop.png`, `closed_loop_samples.md`**
+- Eight target clusters, chosen before generating to span the predicted range from hard to easy.
+- Four conditions on the same prompts with the same largest edit: no edit, a random direction, the
+  usual constant steering vector (target cluster mean minus overall mean), and feedback control, which
+  reads z_t at every token and re-plans 16 tokens ahead with K and B.
+- **Progress**: 0 = the average z of unsteered text, 1 = the target cluster's average z.
+- The two questions are whether feedback control beats the constant vector, and whether the predicted
+  progress matches the measured one.
+
+Tests: `python -m pytest tests/test_control.py -q` (CPU, tiny random LLM, a few minutes).
 
 ## Config notes
 
