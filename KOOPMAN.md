@@ -249,14 +249,35 @@ folder away before running `excite` with different generation settings.
   happen often by themselves.
 - **Cost**: NLL of the steered text under the unsteered model.
 
-**`closed_loop.md`, `closed_loop.png`, `closed_loop_samples.md`**
-- Eight target clusters, chosen before generating to span the predicted range from hard to easy.
-- Four conditions on the same prompts with the same largest edit: no edit, a random direction, the
-  usual constant steering vector (target cluster mean minus overall mean), and feedback control, which
-  reads z_t at every token and re-plans 16 tokens ahead with K and B.
-- **Progress**: 0 = the average z of unsteered text, 1 = the target cluster's average z.
-- The two questions are whether feedback control beats the constant vector, and whether the predicted
-  progress matches the measured one.
+**`closed_loop_b<edit size>.md`, `.png`, `closed_loop_methods_b*.png`, `closed_loop_samples_b*.md`**
+
+Eight target clusters, chosen before generating to span the predicted range from hard to easy. Every
+method continues the same prompts with the same largest edit:
+
+| method | the edit at each token |
+|---|---|
+| no edit | – |
+| RET gradient steering | the paper's method (`evaluation/unsupervised_steering`): 3 small steps along the gradient that moves the encoder's z_t from its current cluster toward the target; nothing once z_t is in the target |
+| constant steering vector | target cluster mean minus overall mean of h, the same at every token |
+| random direction | one random direction per prompt |
+| Koopman feedback control | reads z_t and re-plans 16 tokens ahead with K and B |
+
+- **Progress of the text**: 0 = the average z of unsteered text, 1 = the target cluster's average z,
+  measured on the generated text without the edits. This is the result.
+- **Progress of the edited h**: the same with the edits added. The gradient pushes this number
+  directly, so it can be high even when the text does not change.
+- The questions are whether RET's steering moves the text, whether it beats a constant vector of the
+  same size, and whether the progress predicted with K and B matches the measured one.
+
+RET's method here uses this experiment's clusters (k-means on standardized z by default) and runs for
+the whole continuation. The default edit size is the one in `control.pt` (0.25). The paper's is 0.5:
+
+```bash
+LOOP_ARGS="--budget 0.5 --n-prompts 256" bash scripts/koopman/run_control.sh closedloop
+```
+
+The report is rewritten after every method, in the order none, RET, vector, random, Koopman, so a job
+that hits the time limit leaves a partial one. Submitting it again continues with the missing runs.
 
 Tests: `python -m pytest tests/test_control.py -q` (CPU, tiny random LLM, a few minutes).
 

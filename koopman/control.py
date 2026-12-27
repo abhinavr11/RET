@@ -498,17 +498,22 @@ class KoopmanMPC:
 # ---------------------------------------------------------------------------
 
 def per_doc_sums(model, assigner, runs: list[dict], burn_in: int, device) -> list[dict]:
-    """Per steered document: standardized z, cluster labels and NLL of the generated tokens after ``burn_in``."""
+    """Per steered document, over the generated tokens after ``burn_in``: standardized z and cluster labels,
+    of the text alone and (``*_seen``) of the edited hidden states, the NLL, and the mean edit size."""
+    def totals(z: np.ndarray):
+        if not len(z):
+            return np.zeros(model.d), np.zeros(assigner.K, dtype=int)
+        z = torch.from_numpy(np.asarray(z, dtype=np.float32)).to(device)
+        return (model.to_std(z).double().sum(0).cpu().numpy(),
+                np.bincount(assigner.assign(z).cpu().numpy(), minlength=assigner.K))
+
     out = []
     for r in runs:
         P = r["prefix_length"] + burn_in
-        z = torch.from_numpy(np.asarray(r["z"][P:], dtype=np.float32)).to(device)
-        n = z.shape[0]
-        s = model.to_std(z).double() if n else torch.zeros(0, model.d, dtype=torch.float64, device=device)
-        out.append({"n": n, "s_sum": s.sum(0).cpu().numpy(), "sq": float(s.pow(2).sum()),
-                    "labels": np.bincount(assigner.assign(z).cpu().numpy(), minlength=assigner.K) if n
-                    else np.zeros(assigner.K, dtype=int),
-                    "nll": float(np.sum(r["nll"][P:])) if n else 0.0,
+        s_sum, labels = totals(r["z"][P:])
+        s_seen, labels_seen = totals(r["z_seen"][P:])
+        out.append({"n": max(len(r["z"]) - P, 0), "s_sum": s_sum, "labels": labels, "s_sum_seen": s_seen,
+                    "labels_seen": labels_seen, "nll": float(np.sum(r["nll"][P:])),
                     "u": float(np.linalg.norm(r["u"][r["prefix_length"] - 1:-1], axis=1).mean())
                     if len(r["u"]) > r["prefix_length"] else 0.0})
     return out
@@ -525,3 +530,35 @@ def target_metrics(docs: list[dict], target: np.ndarray, base_mean: np.ndarray, 
     proj = np.array([x["s_sum"] @ w - x["n"] * (base_mean @ w) for x in docs]) / float(w @ w)
     occ = np.array([x["labels"][cluster] for x in docs], float)
     return {"progress": ratio_ci(proj, n, seed=seed), "occupancy": ratio_ci(occ, n, seed=seed)}
+
+
+def average_progress(runs: list[list[dict]], targets: list[np.ndarray], base: list[dict], *, key: str = "s_sum",
+                     n_boot: int = 1000, seed: int = 0) -> np.ndarray | None:
+    """Progress averaged over targets (``runs[i]`` was steered to ``targets[i]``): the estimate, then its
+    bootstrap replicates, (1 + n_boot,). None if a run has no ``key``.
+
+    Runs share their prompts, so prompts are resampled jointly for all targets and for the unsteered
+    text. Results with the same seed can therefore be subtracted to compare two methods.
+    """
+    if any(key not in x for docs in runs for x in docs):
+        return None
+    m = len(base)
+    if any(len(docs) != m for docs in runs):
+        raise ValueError("every run needs the same prompts")
+    W = np.vstack([np.ones(m), np.random.default_rng(seed).multinomial(m, np.full(m, 1 / m), size=n_boot)])
+    base_mean = pooled_mean(base)
+
+    def along(docs, k, w):
+        n = W @ np.array([x["n"] for x in docs], float)
+        return W @ np.array([x[k] @ w for x in docs]) / np.where(n > 0, n, np.nan)
+
+    total = np.zeros(1 + n_boot)
+    for docs, target in zip(runs, targets):
+        w = target - base_mean
+        total += (along(docs, key, w) - along(base, "s_sum", w)) / float(w @ w)
+    return total / len(runs)
+
+
+def interval(x: np.ndarray | None) -> list[float] | None:
+    """[estimate, 2.5%, 97.5%] from ``average_progress`` or a difference of two of them."""
+    return None if x is None else [float(x[0]), *(float(q) for q in np.nanquantile(x[1:], [0.025, 0.975]))]

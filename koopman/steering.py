@@ -11,6 +11,7 @@ model's behaviour (its tokens) moves, and u_t can first influence z_{t+1}.
 
 * ``Steerer``            forward hook that adds V u_t at the last position of every forward pass;
 * ``StreamingEncoder``   the causal RET encoder with a KV cache, for feedback control;
+* ``GradientSteering``   RET's own steering rule: at every token, follow the encoder's gradient to a cluster;
 * ``steered_generate``   batched, left-padded sampling with a controller in the loop;
 * ``excitation``         random piecewise-constant inputs for system identification;
 * ``behaviour_directions``  V from between-cluster differences of h, plus random directions.
@@ -32,6 +33,11 @@ def _hidden(output):
     return output[0] if isinstance(output, tuple) else output
 
 
+def edit_of(u: torch.Tensor, V: torch.Tensor) -> torch.Tensor:
+    """The edit of h behind the inputs u: V u, or for a scalar V the edit is u itself, in units of V."""
+    return u * V if V.ndim == 0 else u @ V.T
+
+
 # ---------------------------------------------------------------------------
 # RET encoder with a KV cache
 # ---------------------------------------------------------------------------
@@ -41,6 +47,7 @@ class StreamingEncoder:
 
     ``mask`` (B, T0) marks the valid positions of the first chunk (left padding is fine: the
     encoder uses rotary positions, so only relative distances matter). Later chunks are valid.
+    ``step`` stores what it is fed; ``peek`` does not, and is differentiable in h.
     """
 
     def __init__(self, encoder, mask: torch.Tensor):
@@ -56,7 +63,8 @@ class StreamingEncoder:
         self.valid = mask.bool()
         self.pos = 0
 
-    def _attention(self, i: int, attn, x: torch.Tensor, positions: torch.Tensor, allow: torch.Tensor):
+    def _attention(self, i: int, attn, x: torch.Tensor, positions: torch.Tensor, allow: torch.Tensor,
+                   keep: bool):
         from ret.models.encoders import _apply_rotary_emb
         B, T, C = x.shape
         q, k, v = (t.view(B, T, attn.nhead, attn.head_dim).transpose(1, 2) for t in attn.qkv(x).chunk(3, dim=-1))
@@ -66,35 +74,45 @@ class StreamingEncoder:
         if self.cache[i] is not None:
             k = torch.cat([self.cache[i][0], k], dim=2)
             v = torch.cat([self.cache[i][1], v], dim=2)
-        self.cache[i] = (k, v)
+        if keep:
+            self.cache[i] = (k, v)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=allow)
         return attn.out_proj(out.transpose(1, 2).contiguous().view(B, T, C))
 
     @torch.no_grad()
     def step(self, h: torch.Tensor) -> torch.Tensor:
         """h: (B, T, d_h) for the next T positions -> z (B, T, d_z)."""
+        return self._run(h, keep=True)
+
+    def peek(self, h: torch.Tensor) -> torch.Tensor:
+        """z if ``h`` came next, without moving on."""
+        return self._run(h, keep=False)
+
+    def _run(self, h: torch.Tensor, keep: bool) -> torch.Tensor:
         h = h.float()
         if self.pointwise:
             return self.enc(h)[0]
         B, T, _ = h.shape
-        if self.pos > 0:
-            self.valid = torch.cat([self.valid, torch.ones(B, T, dtype=torch.bool, device=self.valid.device)], 1)
         total = self.pos + T
-        if self.valid.shape != (B, total):
-            raise ValueError(f"mask {tuple(self.valid.shape)} does not match the {total} positions seen so far")
+        valid = self.valid.to(h.device)
+        if valid.shape[1] < total:
+            valid = torch.cat([valid, torch.ones(B, total - valid.shape[1], dtype=torch.bool, device=h.device)], 1)
+        if valid.shape != (B, total):
+            raise ValueError(f"mask {tuple(valid.shape)} does not match the {total} positions seen so far")
         q_pos = torch.arange(self.pos, total, device=h.device)
         k_pos = torch.arange(total, device=h.device)
-        allow = (k_pos[None] <= q_pos[:, None])[None] & self.valid.to(h.device)[:, None, :]
+        allow = (k_pos[None] <= q_pos[:, None])[None] & valid[:, None, :]
         allow = allow | (k_pos[None] == q_pos[:, None])[None]  # padding rows attend to themselves (no NaN)
         allow = allow[:, None]
         enc = self.enc
         x = enc.input_proj(h) if enc.proj_position == "begin" else h
         for i, layer in enumerate(enc.layers):
-            x = x + self._attention(i, layer.attn, layer.norm1(x), q_pos, allow)
+            x = x + self._attention(i, layer.attn, layer.norm1(x), q_pos, allow, keep)
             x = x + layer.ff(layer.norm2(x))
         if enc.proj_position != "begin":
             x = enc.output_proj(x)
-        self.pos = total
+        if keep:
+            self.pos, self.valid = total, valid
         return enc.output_norm(x)
 
 
@@ -114,6 +132,41 @@ class OpenLoop:
         return self.u[:, n]
 
 
+class GradientSteering:
+    """RET's steering toward one cluster (``evaluation/unsupervised_steering``), for a whole batch at once.
+
+    At every token: find the cluster z_t is in, take the direction d from its center to the target's, and
+    move h_t in ``steps`` small steps along the gradient of  z_t . d  with respect to h_t. The steps add up
+    to at most ``strength`` * ||h_t||, and there is no edit while z_t is already in the target cluster.
+    As in RET, the encoder sees the edited h of all earlier generated tokens.
+
+    Returns the edit in units of ``scale`` (use V = scale), so its norm compares with ||u|| elsewhere.
+    """
+
+    needs_h = True
+
+    def __init__(self, assigner, target: int, strength: float, steps: int, scale: float):
+        self.assigner, self.target, self.strength, self.steps, self.scale = assigner, target, strength, steps, scale
+        self.centers = F.normalize(assigner.centers, dim=-1) if assigner.metric == "cosine" else assigner.centers
+
+    def __call__(self, h: torch.Tensor, stream: StreamingEncoder) -> torch.Tensor:
+        """h: (B, d_h), the clean state of the current token."""
+        with torch.no_grad():
+            current = self.assigner.assign(stream.peek(h[:, None])[:, 0])
+        d = self.centers[self.target] - self.centers[current]
+        d = d / d.norm(dim=-1, keepdim=True).clamp_min(1e-8)  # 0 inside the target cluster
+        size = self.strength / self.steps * h.norm(dim=-1, keepdim=True)
+        x = h.detach()
+        for _ in range(self.steps):
+            with torch.enable_grad():
+                x = x.detach().requires_grad_(True)
+                objective = (self.assigner.transform(stream.peek(x[:, None])[:, 0]) * d).sum()
+                grad, = torch.autograd.grad(objective, x)
+            norm = grad.norm(dim=-1, keepdim=True)
+            x = x.detach() + size * torch.where(norm < 1e-10, torch.zeros_like(grad), grad / norm.clamp_min(1e-10))
+        return (x - h) / self.scale
+
+
 class Steerer:
     """Forward hook on layer L. Call n (0 = the prompt pass) edits the last position, which decides token n."""
 
@@ -126,12 +179,23 @@ class Steerer:
 
     def __call__(self, module, inputs, output):
         h = _hidden(output)
-        z = self.stream.step(h)[:, -1] if self.stream is not None else None  # clean z: before the edit
-        u = self.controller(self.n, z).to(self.V.device, self.V.dtype)
+        last = h[:, -1].float()
+        needs_h = getattr(self.controller, "needs_h", False)
+        if needs_h:  # the stream then holds the edited history
+            if h.shape[1] > 1:
+                self.stream.step(h[:, :-1])
+            u = self.controller(last, self.stream)
+        else:
+            z = self.stream.step(h)[:, -1] if self.stream is not None else None  # clean z: before the edit
+            u = self.controller(self.n, z)
+        u = u.to(self.V.device, self.V.dtype)
+        edited = last + edit_of(u, self.V).to(h.device)
+        if needs_h:
+            self.stream.step(edited[:, None])
         self.applied.append(u.detach().cpu())
         self.n += 1
         new = h.clone()
-        new[:, -1] = (h[:, -1].float() + (u @ self.V.T).to(h.device)).to(h.dtype)
+        new[:, -1] = edited.to(h.dtype)
         return (new, *output[1:]) if isinstance(output, tuple) else new
 
 
@@ -148,7 +212,8 @@ def steered_generate(model, layer, prefixes: list[np.ndarray], V: torch.Tensor, 
     """Sample continuations of token-id ``prefixes`` with ``controller`` editing layer L.
 
     Returns one dict per prefix: ids (P+G,), prefix_length P, u (P+G, r). u[t] is the input applied
-    while the model read token t, i.e. it is the u_t of  g(z_{t+1}) = K g(z_t) + B u_t.
+    while the model read token t, i.e. it is the u_t of  g(z_{t+1}) = K g(z_t) + B u_t. With a scalar V,
+    u is the edit of h itself in units of V (r = d_h).
     """
     B, T = len(prefixes), max(len(p) for p in prefixes)
     ids = torch.full((B, T), int(pad_id), dtype=torch.long)
@@ -157,9 +222,12 @@ def steered_generate(model, layer, prefixes: list[np.ndarray], V: torch.Tensor, 
         ids[b, T - len(p):] = torch.from_numpy(np.asarray(p, dtype=np.int64))
         mask[b, T - len(p):] = 1
     ids, mask = ids.to(device), mask.to(device)
-    if getattr(controller, "needs_z", False) and encoder is None:
-        raise ValueError("this controller needs z: pass the RET encoder")
-    steer = Steerer(V, controller, StreamingEncoder(encoder, mask) if encoder is not None else None)
+    needs_h = getattr(controller, "needs_h", False)
+    if (needs_h or getattr(controller, "needs_z", False)) and encoder is None:
+        raise ValueError("this controller needs the RET encoder")
+    # a needs_h controller is fed the last prompt position separately, after its edit
+    steer = Steerer(V, controller, StreamingEncoder(encoder, mask[:, :-1] if needs_h else mask)
+                    if encoder is not None else None)
     sampling = (dict(do_sample=True, temperature=float(temperature), top_k=0, top_p=1.0) if temperature > 0
                 else dict(do_sample=False))
     torch.manual_seed(int(seed))
@@ -250,15 +318,15 @@ def layer_states(model, layer, seqs: list[np.ndarray], pad_id: int, device, want
 @torch.no_grad()
 def encode_steered_docs(model, layer, encoder, docs: list[dict], V: torch.Tensor, *, pad_id: int, device,
                         want_nll: bool = True) -> list[dict]:
-    """z (clean), z_seen (the encoder also sees the edits V u) and the unsteered NLL for one batch of documents."""
+    """z (clean), z_seen (the encoder also sees the edits) and the unsteered NLL for one batch of documents."""
     h, mask, nll = layer_states(model, layer, [d["ids"] for d in docs], pad_id, device, want_nll)
-    U = torch.zeros(h.shape[0], h.shape[1], V.shape[1], device=V.device, dtype=V.dtype)
+    U = torch.zeros(h.shape[0], h.shape[1], docs[0]["u"].shape[1], device=V.device, dtype=V.dtype)
     for i, d in enumerate(docs):
         U[i, : len(d["ids"])] = torch.from_numpy(d["u"]).to(U)
     h = h.to(V.device)
     m = mask.to(V.device)
     z = encoder(h, attention_mask=m)[0].float().cpu().numpy()
-    z_seen = encoder(h + U @ V.T, attention_mask=m)[0].float().cpu().numpy()
+    z_seen = encoder(h + edit_of(U, V), attention_mask=m)[0].float().cpu().numpy()
     return [{"z": z[i, : len(d["ids"])], "z_seen": z_seen[i, : len(d["ids"])],
              "nll": nll[i] if nll is not None else np.zeros(len(d["ids"]), np.float32)} for i, d in enumerate(docs)]
 

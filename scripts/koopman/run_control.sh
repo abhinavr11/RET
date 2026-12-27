@@ -5,13 +5,14 @@
 #
 #   bash scripts/koopman/run_control.sh excite      # generate with random steering, re-encode to z
 #   bash scripts/koopman/run_control.sh fit         # fit B, held-out tests, reachability
-#   bash scripts/koopman/run_control.sh closedloop  # steer to target clusters with the fitted model
+#   bash scripts/koopman/run_control.sh closedloop  # steer to target clusters: RET's gradient, a vector, K and B
 #   bash scripts/koopman/run_control.sh all
 #
 # Environment variables [defaults]:
 #   CFG [configs/koopman/gptoss20b.yaml]   MODEL [<experiment_dir>/runs/N512_dense_linear_fixed_H32_s0]
 #   PY [python]    FORCE_FIT [0: skip the fit if control.pt is newer than the steered data]
 #   EXCITE_ARGS / FIT_ARGS / LOOP_ARGS [""]  extra flags, e.g. EXCITE_ARGS="--batch-size 32"
+#     LOOP_ARGS="--budget 0.5 --n-prompts 256" steers with the edit size of the RET paper
 set -euo pipefail
 
 STAGE=${1:?usage: run_control.sh excite|fit|closedloop|all}

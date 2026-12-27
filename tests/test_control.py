@@ -1,6 +1,7 @@
 """CPU tests for steering as a control input (koopman/steering.py, koopman/control.py, run_control.sh).
 
 * the streaming encoder and the steered generator against direct recomputation on a tiny LLM;
+* gradient steering against RET's own optimizer (evaluation/unsupervised_steering);
 * the fit of B, the held-out slopes, reachability and the feedback controller on a known linear system;
 * run_control.sh end to end on the tiny LLM.
 
@@ -63,6 +64,19 @@ def test_streaming_encoder_matches_full_context(proj):
         assert torch.allclose(z[b, T0 - n:], ref, atol=1e-4)
 
 
+def greedy_replay(model, layer, ids, edit):
+    """The greedy next token at every position when ``edit`` (L, d_h) is added at the layer output."""
+    def add(_m, _i, out):
+        h = (out[0] if isinstance(out, tuple) else out) + edit[None]
+        return (h, *out[1:]) if isinstance(out, tuple) else h
+
+    handle = layer.register_forward_hook(add)
+    with torch.no_grad():
+        logits = model(torch.from_numpy(ids)[None]).logits[0]
+    handle.remove()
+    return logits.argmax(-1).numpy()
+
+
 def test_steered_generation_is_aligned(tiny):
     """Greedy tokens and z must match a direct forward pass with V u_t added at the recorded positions."""
     from koopman.steering import OpenLoop, encode_steered_docs, steered_generate
@@ -79,17 +93,8 @@ def test_steered_generation_is_aligned(tiny):
         P, L = d["prefix_length"], len(d["ids"])
         assert P == len(prefixes[b]) and np.array_equal(d["ids"][:P], prefixes[b])
         assert np.allclose(d["u"][P - 1:L - 1], u[b, :L - P]) and not d["u"][:P - 1].any() and not d["u"][-1].any()
-
-        def edit(_m, _i, out):
-            h = out[0] if isinstance(out, tuple) else out
-            h = h + (torch.from_numpy(d["u"]) @ V.T)[None]
-            return (h, *out[1:]) if isinstance(out, tuple) else h
-
-        handle = layer.register_forward_hook(edit)
-        with torch.no_grad():
-            logits = model(torch.from_numpy(d["ids"])[None]).logits[0]
-        handle.remove()
-        assert np.array_equal(logits[P - 1:L - 1].argmax(-1).numpy(), d["ids"][P:])
+        replay = greedy_replay(model, layer, d["ids"], torch.from_numpy(d["u"]) @ V.T)
+        assert np.array_equal(replay[P - 1:L - 1], d["ids"][P:])
     enc_docs = encode_steered_docs(model, layer, enc, docs, V, pad_id=pad, device=dev)
     for d, e in zip(docs, enc_docs):
         P = d["prefix_length"]
@@ -122,6 +127,64 @@ def test_controller_sees_clean_z(tiny):
         P, L = d["prefix_length"], len(d["ids"])
         got = torch.stack([seen[n][b] for n in range(L - P)])  # z of positions P-1 .. L-2
         assert torch.allclose(got, reference_z(tiny["llm"], tiny["ckpt"], d["ids"])[P - 1:L - 1], atol=1e-4)
+
+
+@pytest.mark.parametrize("metric,steps", [("cosine", 3), ("euclidean", 1), ("euclidean", 3)])
+def test_gradient_steering_matches_ret(tiny, metric, steps):
+    """The batched version with a KV cache must give the edits of RET's own optimizer, token by token."""
+    from evaluation.unsupervised_steering.mppi import GradientSteerer
+    from evaluation.unsupervised_steering.targets import assign_cluster_torch, preprocess_z_torch
+    from koopman.clusters import ClusterAssigner
+    from koopman.steering import GradientSteering, encode_steered_docs, layer_states, steered_generate
+    model, layer, _tok, pad, dev, enc = tiny["loaded"]
+    rng = np.random.default_rng(2)
+    prefixes = [rng.integers(2, 42, size=n) for n in (1, 9, 5)]
+    torch.manual_seed(1)
+    a = ClusterAssigner(D, 4, metric=metric)
+    a.mu.copy_(0.1 * torch.randn(D))
+    a.centers.copy_(torch.randn(4, D))
+    with torch.no_grad():
+        for b, p in enumerate(prefixes):  # every prompt starts in its own cluster 0..2, so never in the target
+            a.centers[b] = enc(layer_states(model, layer, [p], pad, dev)[0])[0][0, -1] - a.mu
+    target, strength, scale = 3, 0.8, 5.0
+
+    def same(x, y):  # per token, relative to the size of the edit
+        x, y = torch.as_tensor(x), torch.as_tensor(y)
+        return bool(((x - y).norm(dim=1) <= 0.02 * y.norm(dim=1) + 1e-6).all())
+
+    kw = dict(max_new=10, temperature=0.0, pad_id=pad, device=dev, seed=0, encoder=enc)
+    V = torch.tensor(scale)
+    docs = steered_generate(model, layer, prefixes, V, GradientSteering(a, target, strength, steps, scale), **kw)
+    alone = steered_generate(model, layer, prefixes[:1], V, GradientSteering(a, target, strength, steps, scale), **kw)
+    assert np.array_equal(alone[0]["ids"], docs[0]["ids"]) and same(alone[0]["u"], docs[0]["u"])
+
+    unit = torch.nn.functional.normalize(a.centers, dim=-1)
+    centers = unit if metric == "cosine" else a.centers
+    ret = GradientSteerer(strength=strength, gradient_steps=steps, d_h=16, device="cpu", normalize_z=metric == "cosine")
+    enc_docs = encode_steered_docs(model, layer, enc, docs, V, pad_id=pad, device=dev)
+    for d, e in zip(docs, enc_docs):
+        P, L = d["prefix_length"], len(d["ids"])
+        h = layer_states(model, layer, [d["ids"]], pad, dev)[0]
+        history = [h[:, t:t + 1] for t in range(P - 1)]
+        edits = torch.zeros(L, 16)
+        for t in range(P - 1, L - 1):
+            h_t = h[:, t:t + 1]
+            with torch.no_grad():
+                z = enc(torch.cat(history + [h_t], 1))[0][:, -1]
+            current, _, _ = assign_cluster_torch(preprocess_z_torch(z, a.mu, metric == "cosine"), unit,
+                                                 torch.zeros(4, dtype=torch.long), metric=metric, centers_raw=a.centers)
+            delta = ret.step(h_t, history, enc, a.mu, centers[target], centers[current])
+            assert float(delta.norm()) <= strength * float(h_t.norm()) + 1e-4
+            edits[t] = delta[0, 0]
+            history.append(h_t + delta)
+        assert edits[P - 1].norm() > 0.01 * h[0, P - 1].norm()
+        assert same(torch.from_numpy(d["u"]) * scale, edits)
+        assert np.array_equal(greedy_replay(model, layer, d["ids"], torch.from_numpy(d["u"]) * scale)[P - 1:L - 1],
+                              d["ids"][P:])
+        with torch.no_grad():
+            seen = enc(torch.cat(history, 1))[0][0].numpy()
+        assert np.allclose(e["z_seen"][:L - 1], seen, atol=1e-2)
+        assert not np.allclose(e["z_seen"][P - 1], e["z"][P - 1], atol=1e-3)
 
 
 def test_excitation_and_directions():
@@ -238,6 +301,29 @@ def test_reachability_and_feedback(linear_system):
     assert u.shape == (4, 5) and not u[:, R:].any() and float(u.norm(dim=1).max()) <= 0.2 + 1e-5
 
 
+def test_average_progress():
+    from koopman.control import average_progress, interval, pooled_mean, target_metrics
+    rng = np.random.default_rng(0)
+
+    def docs(shift):
+        out = []
+        for n in rng.integers(20, 60, size=80):
+            s = rng.normal(size=(n, D)) + shift
+            out.append({"n": int(n), "s_sum": s.sum(0), "labels": np.array([n, 0])})
+        return out
+
+    base, goals = docs(np.zeros(D)), [np.eye(D)[0] * 4, np.eye(D)[1] * 4]
+    far, near = [docs(g * 0.5) for g in goals], [docs(g * 0.1) for g in goals]
+    x, y = average_progress(far, goals, base), average_progress(near, goals, base)
+    single = [target_metrics(r, g, pooled_mean(base), 0)["progress"][0] for r, g in zip(far, goals)]
+    assert abs(x[0] - np.mean(single)) < 1e-9
+    mid, lo, hi = interval(x)
+    assert lo < mid < hi and abs(mid - 0.5) < 0.05 and abs(interval(y)[0] - 0.1) < 0.05
+    assert interval(x - y)[1] > 0.3
+    assert not average_progress([base], goals[:1], base).any()  # unsteered text is 0 in every resample
+    assert average_progress(far, goals, base, key="s_sum_seen") is None and interval(None) is None
+
+
 # ---------------------------------------------------------------------------
 # End to end
 # ---------------------------------------------------------------------------
@@ -277,16 +363,20 @@ def test_run_control_end_to_end(tiny, tmp_path):
     run()
     out = tmp_path / "exp" / "control"
     for f in ("directions.pt", "control.pt", "control_fit.md", "steering_response.png", "reachable_directions.png",
-              "closed_loop.md", "closed_loop.png", "closed_loop_samples.md"):
+              "closed_loop_b1.md", "closed_loop_b1.png", "closed_loop_methods_b1.png", "closed_loop_samples_b1.md"):
         assert (out / f).stat().st_size > 0, f
     fit = json.loads((out / "control_fit.json").read_text())
     assert fit["n_behaviour"] == 3 and fit["n_random"] == 2
     assert len(fit["response"]["models"]["multistep"]["slope"]) == 3
-    loop = json.loads((out / "closed_loop.json").read_text())
-    assert set(loop["summary"]) == {"none", "random", "vector", "mpc"} and len(loop["targets"]) == 2
-    assert abs(loop["summary"]["none"]["progress"]) < 1e-6 and loop["summary"]["none"]["edit"] == 0
+    loop = json.loads((out / "closed_loop_b1.json").read_text())
+    summary = loop["summary"]
+    assert set(summary) == {"none", "random", "vector", "mpc", "ret"} and len(loop["targets"]) == 2
+    assert np.abs(summary["none"]["progress"]).max() < 1e-6 and summary["none"]["edit"] == 0
+    assert np.allclose(summary["none"]["progress"], summary["none"]["progress_seen"], atol=1e-3)
     for c in ("random", "vector", "mpc"):
-        assert 0 < loop["summary"][c]["edit"] <= 1.0 + 1e-4
+        assert 0 < summary[c]["edit"] <= 1.0 + 1e-4
+    assert summary["ret"]["edit"] > 0 and summary["ret"]["progress_seen"][0] != summary["ret"]["progress"][0]
+    assert set(loop["compare"]) == {"ret_minus_vector", "ret_minus_mpc", "mpc_minus_vector"}
     # resubmitting repeats nothing
     before = {p: p.stat().st_mtime_ns for p in out.rglob("*.pt")}
     text = run()
